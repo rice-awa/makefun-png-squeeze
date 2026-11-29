@@ -265,32 +265,45 @@ function channelForm(rgba, a, grey) {
   return { ct, bpp: CH[ct], samples: samplesOf(rgba, ct), plte: null, trns };
 }
 
-const DEF = constants.Z_DEFAULT_STRATEGY;
-const FILT = constants.Z_FILTERED;
-const RLE = constants.Z_RLE;
+const DEF = { strategy: constants.Z_DEFAULT_STRATEGY, memLevel: 9 };
+const DEF8 = { strategy: constants.Z_DEFAULT_STRATEGY, memLevel: 8 };
+const FILT = { strategy: constants.Z_FILTERED, memLevel: 9 };
+const RLE = { strategy: constants.Z_RLE, memLevel: 9 };
+const FIXED = { strategy: constants.Z_FIXED, memLevel: 8 };
 const FILTERSET = [0, 1, 2, 4, 'minsum', 'pairs'];
+const PALFILTERS = [0, 'minsum'];
 
 function bestPng(rgba, w, h) {
   const a = analyse(rgba);
   const forms = [];
   if (a.colours !== null) {
-    forms.push({ name: 'pal-count', form: paletteForm(rgba, a.colours, 'count'), filters: FILTERSET, strategies: [DEF, RLE] });
-    forms.push({ name: 'pal-lum', form: paletteForm(rgba, a.colours, 'luminance'), filters: FILTERSET, strategies: [DEF, RLE] });
+    forms.push({ name: 'pal-count', form: paletteForm(rgba, a.colours, 'count'), filters: PALFILTERS, strategies: [DEF, DEF8] });
+    forms.push({ name: 'pal-first', form: paletteForm(rgba, a.colours, 'first'), filters: PALFILTERS, strategies: [DEF, DEF8] });
+    forms.push({ name: 'pal-lum', form: paletteForm(rgba, a.colours, 'luminance'), filters: PALFILTERS, strategies: [DEF, DEF8] });
   }
   const ch = channelForm(rgba, a, a.grey);
-  forms.push({ name: 'channels', form: ch, filters: FILTERSET, strategies: [DEF, FILT] });
+  forms.push({ name: 'channels', form: ch, filters: FILTERSET, strategies: [DEF, DEF8, FILT] });
 
   let best = null;
+  const consider = (bytes, form, z, name, choice, strategy) => {
+    if (best === null || bytes < best.bytes) best = { bytes, form, z: new Uint8Array(z.buffer, z.byteOffset, z.length), name, choice, strategy };
+  };
   for (const { name, form, filters, strategies } of forms) {
+    const overhead = 12 + 13 + 12 + 4 + (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
+    // Screen every filter with the default configuration, then refine the two best.
+    const screened = [];
     for (const choice of filters) {
       const data = filtered(form.samples, w, h, form.bpp, choice);
-      for (const strategy of strategies) {
-        const z = deflateSync(data, { level: 9, memLevel: 9, strategy });
-        const overhead = 12 + 13 + 12 + 4 + (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
-        const bytes = z.length + overhead;
-        if (best === null || bytes < best.bytes) {
-          best = { bytes, form, z: new Uint8Array(z.buffer, z.byteOffset, z.length), name, choice, strategy };
-        }
+      const z = deflateSync(data, { level: 9, ...DEF });
+      screened.push({ choice, data, z, n: z.length });
+    }
+    screened.sort((x, y) => x.n - y.n);
+    for (const cand of screened.slice(0, 2)) {
+      consider(cand.n + overhead, form, cand.z, name, cand.choice, DEF);
+      for (const cfg of strategies) {
+        if (cfg === DEF) continue;
+        const z = deflateSync(cand.data, { level: 9, ...cfg });
+        consider(z.length + overhead, form, z, name, cand.choice, cfg);
       }
     }
   }
@@ -298,7 +311,7 @@ function bestPng(rgba, w, h) {
   if (best.form.plte) chunks.push(['PLTE', best.form.plte]);
   if (best.form.trns) chunks.push(['tRNS', best.form.trns]);
   chunks.push(['IDAT', best.z], ['IEND', new Uint8Array(0)]);
-  return { out: pngOf(chunks), meta: { name: best.name, choice: best.choice, bytes: best.bytes } };
+  return { out: pngOf(chunks), meta: { name: best.name, choice: best.choice, bytes: best.bytes, strategy: best.strategy } };
 }
 
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -308,5 +321,5 @@ for (const id of readdirSync(IN).sort()) {
   const { out, meta } = bestPng(rgba, w, h);
   mkdirSync(join(OUT, id), { recursive: true });
   writeFileSync(join(OUT, id, 'image.png'), out);
-  console.error(`${id} ${w}x${h} ${meta.bytes} bytes via ${meta.name}/${meta.choice}`);
+  console.error(`${id} ${w}x${h} ${meta.bytes} bytes via ${meta.name}/${meta.choice} strat=${meta.strategy?.strategy} mem=${meta.strategy?.memLevel}`);
 }
