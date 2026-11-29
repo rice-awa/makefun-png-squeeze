@@ -5,6 +5,7 @@
 // non-interlaced, a single zlib stream (level 9, memLevel 9).
 
 import { constants, deflateSync } from 'node:zlib';
+import { deflateZlib } from './zopfli.mjs';
 
 const BPP = Object.freeze({ 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 });
 
@@ -395,6 +396,10 @@ const DEFAULT_OPTS = Object.freeze({
   bruteLevel: 6,
   bruteForms: 1,
   memLevels: [5, 6, 7],
+  pickMemLevels: [5, 6, 7],
+  gridRaws: 4,
+  gridMemLevels: [5, 6, 7],
+  extraWindowMemLevels: [6],
   extraWindowBits: 14,
 });
 
@@ -423,7 +428,7 @@ export function search(rgba, width, height, options = {}) {
   const top = screened[0];
   const bestNonZero = screened.find((c) => c.choice !== 0);
   const bruteHelps = top.choice !== 0 || bestNonZero === undefined || top.score > 0.985 * bestNonZero.score;
-  if (opts.brute && bruteHelps) {
+  if (opts.brute && (bruteHelps || opts.bruteAlways)) {
     const raw = filtered(top.form.samples, width, height, top.form.bpp, 'brute', opts.bruteLevel);
     raws.push({ form: top.form, choice: `brute${opts.bruteLevel}`, raw });
   }
@@ -444,14 +449,17 @@ export function search(rgba, width, height, options = {}) {
       score: z.length + entry.form.chunkBytes,
     });
   };
-  for (const entry of raws) {
-    for (const memLevel of opts.memLevels) evaluate(entry, memLevel, 15, 'default');
+  const gridRaws = opts.gridRaws ?? raws.length;
+  const pickMems = opts.pickMemLevels ?? [opts.pickMem ?? 6];
+  for (const entry of raws.slice(0, gridRaws)) {
+    for (const memLevel of pickMems) evaluate(entry, memLevel, 15, 'default');
   }
   let bestSoFar = considered[0];
   for (const c of considered) if (c.score < bestSoFar.score) bestSoFar = c;
   const bestEntry = raws.find((r) => r.form.key === bestSoFar.form.key && r.choice === bestSoFar.choice);
-  for (const memLevel of opts.memLevels) evaluate(bestEntry, memLevel, 15, 'filtered');
-  for (const memLevel of [6, 7]) evaluate(bestEntry, memLevel, opts.extraWindowBits, 'filtered');
+  for (const memLevel of opts.gridMemLevels ?? opts.memLevels) evaluate(bestEntry, memLevel, 15, 'default');
+  for (const memLevel of opts.gridMemLevels ?? opts.memLevels) evaluate(bestEntry, memLevel, 15, 'filtered');
+  for (const memLevel of opts.extraWindowMemLevels ?? [6, 7]) evaluate(bestEntry, memLevel, opts.extraWindowBits, 'filtered');
 
   considered.sort((a, b) => a.score - b.score || a.zlib.length - b.zlib.length);
   const best = considered[0];
@@ -465,6 +473,8 @@ export function search(rgba, width, height, options = {}) {
 
   return {
     bytes,
+    raw: bestEntry && bestEntry.raw ? bestEntry.raw : null,
+    form: best.form,
     meta: {
       colourType: best.form.ct,
       form: best.form.key,
@@ -481,9 +491,42 @@ export function search(rgba, width, height, options = {}) {
   };
 }
 
+/** Build a PNG from a form and its IDAT stream. */
+export function buildPng(width, height, form, idat) {
+  const chunks = [['IHDR', ihdrOf(width, height, form.ct)]];
+  if (form.plte !== null) chunks.push(['PLTE', form.plte]);
+  if (form.trns !== null) chunks.push(['tRNS', form.trns]);
+  chunks.push(['IDAT', idat]);
+  chunks.push(['IEND', new Uint8Array(0)]);
+  return pngOf(chunks);
+}
+
+// Zopfli config table, chosen by raw stream length only (deterministic).
+export const ZCFG_TABLE = Object.freeze([
+  Object.freeze({ max: Infinity, cfg: Object.freeze({ parser: 'sparse', bt: true, iterations: 2, maxChain: 32 }) }),
+]);
+export function zcfgFor(n) {
+  for (const row of ZCFG_TABLE) if (n <= row.max) return row.cfg;
+  return ZCFG_TABLE[ZCFG_TABLE.length - 1].cfg;
+}
+
+/**
+ * Full pipeline: filter/form search, then an optimal-parse deflate of the
+ * winner's filtered stream; the smaller of the two is written.
+ */
 export function encodeBest(rgba, width, height, options = {}) {
-  const { bytes, meta } = search(rgba, width, height, options);
-  return { bytes, meta };
+  const r = search(rgba, width, height, options);
+  let best = r.bytes;
+  let how = 'zlib';
+  if (r.raw !== null && r.form !== null) {
+    const cfg = options.zcfg ?? zcfgFor(r.raw.length);
+    const z = deflateZlib(r.raw, cfg);
+    const out = buildPng(width, height, r.form, z);
+    if (out.length < best.length) { best = out; how = 'zopfli'; }
+  }
+  r.bytes = best;
+  r.how = how;
+  return r;
 }
 
 export default encodeBest;
