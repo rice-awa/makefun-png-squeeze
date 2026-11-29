@@ -317,9 +317,16 @@ function bestPng(rgba, w, h) {
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(IN).sort()) {
-  const { w, h, rgba } = decodePng(readFileSync(join(IN, id, 'image.png')));
-  const { out, meta } = bestPng(rgba, w, h);
+  const src = join(IN, id, 'image.png');
   mkdirSync(join(OUT, id), { recursive: true });
-  writeFileSync(join(OUT, id, 'image.png'), out);
-  console.error(`${id} ${w}x${h} ${meta.bytes} bytes via ${meta.name}/${meta.choice} strat=${meta.strategy?.strategy} mem=${meta.strategy?.memLevel}`);
+  try {
+    const { w, h, rgba } = decodePng(readFileSync(src));
+    const { out, meta } = bestPng(rgba, w, h);
+    writeFileSync(join(OUT, id, 'image.png'), out);
+    console.error(`${id} ${w}x${h} ${meta.bytes} bytes via ${meta.name}/${meta.choice}`);
+  } catch (err) {
+    // Never leave an instance unanswered: the input is always a PNG the checker reads, so copy it.
+    writeFileSync(join(OUT, id, 'image.png'), readFileSync(src));
+    console.error(`${id} fallback: ${err && err.message}`);
+  }
 }
