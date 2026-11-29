@@ -1,5 +1,5 @@
 // Pure-JavaScript, dependency-free, deterministic zlib (deflate) encoder.
-// Strategy: zopfli-style iterative optimal LZ77 parsing over a bounded hash-chain
+// Strategy: zopfli-style iterative optimal LZ77 parsing over a bounded
 // match set, dynamic Huffman blocks with length-limited codes, and entropy-based
 // block splitting. No randomness, no clock: same input -> same bytes.
 'use strict';
@@ -393,7 +393,7 @@ function computeStats(set, n) {
   return { freqLL, freqD, extraBits };
 }
 
-function buildCosts(freqLL, freqD, scale = 0, unseen = 8) {
+function buildCosts(freqLL, freqD, scale = 0) {
   const CostArray = scale ? Uint16Array : Float64Array;
   const litCost = new CostArray(256);
   const lenCost = new CostArray(259);
@@ -405,7 +405,7 @@ function buildCosts(freqLL, freqD, scale = 0, unseen = 8) {
   const llc = new Float64Array(286);
   for (let s = 0; s < 286; s++) {
     const f = freqLL[s];
-    llc[s] = logTLL + (f > 0 ? -Math.log2(f) : unseen);
+    llc[s] = logTLL + (f > 0 ? -Math.log2(f) : 8);
   }
   for (let b = 0; b < 256; b++) litCost[b] = scale ? Math.round(llc[b] * scale) : llc[b];
   for (let l = MIN_MATCH; l <= MAX_MATCH; l++) {
@@ -418,7 +418,7 @@ function buildCosts(freqLL, freqD, scale = 0, unseen = 8) {
   const dc = new Float64Array(30);
   for (let s = 0; s < 30; s++) {
     const f = freqD[s];
-    dc[s] = logTD + (f > 0 ? -Math.log2(f) : unseen);
+    dc[s] = logTD + (f > 0 ? -Math.log2(f) : 8);
   }
   for (let s = 0; s < 30; s++) {
     const lo = DIST_BASE[s], hi = s === 29 ? WINDOW + 1 : DIST_BASE[s + 1];
@@ -763,7 +763,7 @@ function encodeBody(raw, n, set, bounds) {
 // Block splitting: DP over candidate boundaries with an entropy cost model
 // ---------------------------------------------------------------------------
 
-function splitBlocks(set, penalty = BLOCK_PENALTY_BITS) {
+function splitBlocks(set) {
   const T = set.count;
   if (T < BLOCK_SPLIT_MIN_TOKENS) return [0, T];
   const step = Math.max(256, Math.ceil(T / SPLIT_CANDIDATES));
@@ -809,7 +809,7 @@ function splitBlocks(set, penalty = BLOCK_PENALTY_BITS) {
         totalD += f;
         sum += fLog[f];
       }
-      const c = best[i] + fLog[cand[j] - cand[i] + 1] + fLog[totalD] - sum + penalty;
+      const c = best[i] + fLog[cand[j] - cand[i] + 1] + fLog[totalD] - sum + BLOCK_PENALTY_BITS;
       if (c < best[j]) { best[j] = c; from[j] = i; }
     }
   }
@@ -842,112 +842,140 @@ function adler32(buf) {
 }
 
 // ---------------------------------------------------------------------------
-// Public API
+// Compact parser
 // ---------------------------------------------------------------------------
 
-// Binary suffix trees retain dictionary history across parse tiles.
+// The compact parser shares a binary suffix dictionary between cost-model tiles.
 const SLOTS = 8;
+const PARSE_TILE = 262144;
+const COST_SCALE = 64;
+
 function sparseIndex(raw) {
-  const n = raw.length, words = new Uint32Array(n + 8), run = new Uint32Array(n + 8);
+  const n = raw.length;
+  const words = new Uint32Array(n + 8), run = new Uint32Array(n + 8);
   let w = 0, r3 = 0, r4 = 0;
   for (let i = n - 1; i >= 0; --i) {
     w = (w << 8) | raw[i];
     words[i] = w;
     r3 = raw[i] === raw[i + 3] ? r3 + 1 : 3;
     r4 = raw[i] === raw[i + 4] ? r4 + 1 : 4;
-    const period = r3 > r4 ? 3 : (w & 65535) !== (w >>> 16) ? 4 : (w & 255) !== ((w >>> 8) & 255) ? 2 : 1;
-    run[i] = (Math.max(r3, r4) << 3) | period;
+    // A maximal period-4 run also has period 1 or 2 when its first word does.
+    const p = r3 > r4 ? 3 : (w & 65535) !== (w >>> 16) ? 4
+      : (w & 255) !== ((w >>> 8) & 255) ? 2 : 1;
+    run[i] = (Math.max(r3, r4) << 3) | p;
   }
   return {
-    words, run, tree: new Int32Array(65536).fill(-1),
-    short: new Int32Array(65536).fill(-1), long: new Int32Array(262144).fill(-1),
+    words, run,
+    tree: new Int32Array(2 * WINDOW).fill(-1),
+    near3: new Int32Array(65536).fill(-1),
+    near5: new Int32Array(262144).fill(-1),
+    roots: new Int32Array(262144).fill(-1),
   };
 }
 
-// Equal 258-byte keys replace their predecessor. Each comparison front
-// retains the prefix length already verified by the walk.
-function btKey(words, i, hashBytes, suffixMask) {
-  const w = words[i];
-  return hashBytes === 3 ? Math.imul(w & 0xffffff, 0x9e3779b1) >>> 16
-    : Math.imul(w ^ Math.imul(words[i + 4] & suffixMask, 0x85ebca6b), 0x9e3779b1) >>> 14;
+function prefix3(w) {
+  return Math.imul(w & 0xffffff, 0x9e3779b1) >>> 16;
 }
 
-// A periodic interval has at most four distinct 258-byte keys. If all
-// phases are already at their tree roots, only the final occurrence of
-// each phase needs insertion; the skipped copies share those exact keys.
-function advancePeriodic(words, i, jump, p, short, roots, tree, hashBytes, suffixMask, children) {
+function prefix5(words, i) {
+  return Math.imul(words[i] ^ Math.imul(words[i + 4] & 255, 0x85ebca6b), 0x9e3779b1) >>> 14;
+}
+
+// At most four distinct 258-byte keys occur in a periodic interval.
+// Once every phase is rooted, inserting its last occurrence represents
+// all intervening inserts of that same key.
+function advancePeriodic(idx, i, jump, p, children) {
+  const { words, near3, near5, roots, tree } = idx;
   for (let q = 0; q < p; q++) {
     const a = i - p + q;
-    if (roots[btKey(words, a, hashBytes, suffixMask)] !== a) return false;
-    const slot = (a & 32767) * 2;
+    if (roots[prefix5(words, a)] !== a) return false;
+    const slot = (a & (WINDOW - 1)) * 2;
     children[q * 2] = tree[slot];
     children[q * 2 + 1] = tree[slot + 1];
   }
   for (let q = 0; q < p; q++) {
     const b = i + jump - p + q;
-    const slot = (b & 32767) * 2;
-    short[Math.imul(words[b] & 0xffffff, 0x9e3779b1) >>> 16] = b;
-    roots[btKey(words, b, hashBytes, suffixMask)] = b;
+    const slot = (b & (WINDOW - 1)) * 2, key = prefix5(words, b);
+    near3[prefix3(words[b])] = b;
+    near5[key] = roots[key] = b;
     tree[slot] = children[q * 2];
     tree[slot + 1] = children[q * 2 + 1];
   }
   return true;
 }
 
-function btMatches(raw, idx, off, end, buf, cfg) {
-  const { words, run, short, long, tree } = idx, { count, edges, period, children } = buf;
-  const n = end - off, depth = cfg.maxChain, hashBytes = cfg.hashBytes ?? 3, bulk = cfg.bulk, stride = cfg.stride ?? 1;
-  const h = hashBytes === 3 ? short : long;
-  const suffixMask = hashBytes === 8 ? -1 : (1 << ((hashBytes - 4) * 8)) - 1;
+function matchLength(raw, words, run, i, j, l, limit, r) {
+  if (r > l && r >= 8 && limit >= 8 &&
+      (l >= 8 || (words[j] === words[i] && words[j + 4] === words[i + 4]))) {
+    // Equal first eight bytes imply either the same period, or constant
+    // bytes (when periods 3 and 4 differ). Unequal run lengths then break
+    // at the shorter run's first nonperiodic byte.
+    const other = run[j] >>> 3;
+    const common = Math.min(r, other, limit);
+    if (r !== other) return common;
+    l = Math.max(l, common);
+  }
+  while (l + 4 <= limit && words[i + l] === words[j + l]) l += 4;
+  while (l < limit && raw[i + l] === raw[j + l]) ++l;
+  return l;
+}
+
+// Tree walks keep the prefix lengths known at the two comparison fronts.
+function btMatches(raw, idx, off, end, buf, depth) {
+  const { words, run, near3, near5, roots, tree } = idx;
+  const { count, edges, period, children } = buf;
+  const n = end - off;
   count.fill(0, 0, n);
   period.fill(0, 0, n);
   let oldD = 0, oldL = 0;
-  for (let i = off; i < end && i + 2 < raw.length; i++) {
+  for (let i = off, stop = Math.min(end, raw.length - 2); i < stop; i++) {
     const w = words[i], facts = run[i], r = facts >>> 3, p = facts & 7;
     const remain = end - i, at = i - off;
     const covered = Math.min(r, remain) - 257;
-    if (bulk && covered >= 16 && i >= p && words[i - p] === w) {
+    if (covered >= 16 && i >= p && words[i - p] === w) {
       const jump = covered - covered % p;
-      if (advancePeriodic(words, i, jump, p, short, h, tree, hashBytes, suffixMask, children)) {
+      if (advancePeriodic(idx, i, jump, p, children)) {
         period.fill(p, at, at + jump);
         oldD = p;
-        oldL = 258;
+        oldL = MAX_MATCH;
         i += jump - 1;
         continue;
       }
     }
-    const h3 = Math.imul(w & 0xffffff, 0x9e3779b1) >>> 16;
-    const key = hashBytes === 3 ? h3 : btKey(words, i, hashBytes, suffixMask);
-    const base = at * SLOTS, limit = Math.min(258, raw.length - i);
-    const ring = (i & 32767) * 2, low = Math.max(0, i - 32767);
-    let left = ring, right = ring + 1, lc = 0, rc = 0, j = h[key];
+    const k3 = prefix3(w), k5 = prefix5(words, i);
+    // Prefix-5 gives a cheap short match. For a run that ends within
+    // 258 bytes, tree keys distinguish the run length and the exit byte.
+    const key = r >= 8 && r < MAX_MATCH
+      ? k5 ^ (Math.imul((r << 8) | raw[i + r], 0x9e3779b1) >>> 14) : k5;
+    const base = at * SLOTS, limit = Math.min(MAX_MATCH, raw.length - i);
+    const ring = (i & (WINDOW - 1)) * 2, low = Math.max(0, i - WINDOW + 1);
+    let left = ring, right = ring + 1, lc = 0, rc = 0, j = roots[key];
     let best = 2, stored = 2, k = 0, d = 0;
-    if (hashBytes !== 3) {
-      const near = short[h3];
-      short[h3] = i;
-      if (near >= low && near !== j && ((words[near] ^ w) & 0xffffff) === 0) {
-        let l = 3;
-        while (l < Math.min(limit, hashBytes) && raw[i + l] === raw[near + l]) ++l;
-        stored = Math.min(l, remain);
-        if (stored >= 3) edges[base + k++] = ((i - near) << 9) | stored;
+    const a = near3[k3], b = near5[k5];
+    near3[k3] = near5[k5] = roots[key] = i;
+    if (a >= low && a !== j && ((words[a] ^ w) & 0xffffff) === 0) {
+      let l = 3;
+      while (l < Math.min(limit, 5) && raw[i + l] === raw[a + l]) ++l;
+      stored = Math.min(l, remain);
+      if (stored >= 3) edges[base + k++] = ((i - a) << 9) | stored;
+    }
+    if (key !== k5 && b >= low && b !== j && words[b] === w) {
+      best = matchLength(raw, words, run, i, b, Math.min(4, limit), limit, r);
+      d = i - b;
+      const clipped = Math.min(best, remain);
+      if (clipped > stored) {
+        stored = clipped;
+        edges[base + k++] = (d << 9) | stored;
       }
     }
-    h[key] = i;
-    const carry = oldL >= 96 && (i & (stride - 1)) !== 0 ? oldL - 1 : 0;
-    let t = carry ? Math.min(depth, 4) : depth;
+    let t = depth;
     while (j >= low && t-- > 0) {
-      const jr = (j & 32767) * 2;
-      let l = Math.min(lc, rc);
-      if (i - j === oldD && oldL - 1 > l) l = oldL - 1;
-      // Equal first eight bytes prove the common period (mixed periods 3/4
-      // can share eight bytes only if those bytes are constant).
-      if (r > l && r >= 8 && limit >= 8 && (l >= 8 || (words[j] === w && words[j + 4] === words[i + 4])))
-        l = Math.max(l, 8, Math.min(r, run[j] >>> 3, limit));
-      while (l + 4 <= limit && words[i + l] === words[j + l]) l += 4;
-      while (l < limit && raw[i + l] === raw[j + l]) ++l;
+      const jr = (j & (WINDOW - 1)) * 2, delta = i - j;
+      const floor = delta === oldD ? Math.max(oldL - 1, Math.min(lc, rc)) : Math.min(lc, rc);
+      const l = matchLength(raw, words, run, i, j, floor, limit, r);
       if (l > best) {
         best = l;
-        d = i - j;
+        d = delta;
         const clipped = Math.min(l, remain);
         if (clipped > stored) {
           stored = clipped;
@@ -976,135 +1004,138 @@ function btMatches(raw, idx, off, end, buf, cfg) {
       tree[left] = -1;
       tree[right] = -1;
     }
-    if (carry > best) {
-      let l = carry;
-      const j = i - oldD;
-      while (l + 4 <= limit && words[i + l] === words[j + l]) l += 4;
-      while (l < limit && raw[i + l] === raw[j + l]) ++l;
-      best = l;
-      d = oldD;
-      const clipped = Math.min(l, remain);
-      if (clipped > stored) {
-        edges[base + Math.min(k, SLOTS - 1)] = (d << 9) | clipped;
-        if (k < SLOTS) ++k;
-      }
-    }
     oldD = d;
     oldL = best;
     count[at] = k;
   }
 }
 
-function sparseGreedy(raw,off,n,buf,out){
-  const {count,edges,period}=buf;
-  let t=0;
-  for(let i=0;i<n;){
-    const k=count[i],e=period[i] ? (period[i]<<9)|258 : k ? edges[i*SLOTS+k-1] : 0,l=e&511;
-    const ahead=i+1<n?count[i+1]:0, nextLen=i+1<n && period[i+1] ? 258 : ahead ? edges[(i+1)*SLOTS+ahead-1]&511 : 0;
-    if(l && nextLen<=l+1){
-      out.len[t]=l; out.dist[t]=e>>>9; i+=l;
-    }else{out.len[t]=0;out.lit[t]=raw[off+i];++i;}
-    ++t;
+function sparseGreedy(raw, off, n, buf, out) {
+  const { count, edges, period } = buf;
+  let t = 0;
+  for (let i = 0; i < n; t++) {
+    const k = count[i];
+    const e = period[i] ? (period[i] << 9) | MAX_MATCH : k ? edges[i * SLOTS + k - 1] : 0;
+    const l = e & 511;
+    const kNext = i + 1 < n ? count[i + 1] : 0;
+    const nextLen = i + 1 < n && period[i + 1] ? MAX_MATCH
+      : kNext ? edges[(i + 1) * SLOTS + kNext - 1] & 511 : 0;
+    if (l && nextLen <= l + 1) {
+      out.len[t] = l;
+      out.dist[t] = e >>> 9;
+      i += l;
+    } else {
+      out.len[t] = 0;
+      out.lit[t] = raw[off + i++];
+    }
   }
-  out.start=0;out.count=t;
+  out.start = 0;
+  out.count = t;
 }
 
-const ENDPOINTS = [18,22,26,30,32,34,42,50,58,66,82,98,114,130,162,194,226,258];
-function lengthTable(mode) {
-  const byMax = new Array(259);
-  const first = new Uint8Array(259 * 259);
-  for (let hi = 3; hi <= 258; hi++) {
-    const list = [];
-    for (let l = 3; l <= hi; l++) {
-      if (l === hi || (mode === 0 && (l <= 16 || l >= hi - 5 || ENDPOINTS.includes(l)))
-                   || (mode === 3 && (l <= 10 || l >= hi - 2 || ENDPOINTS.includes(l)))
-                   || (mode === 4 && (l <= 8 || l >= hi - 1 || (l < 100 && ENDPOINTS.includes(l))))
-                   || (mode === 5 && (l <= 6 || l === hi - 1) && hi !== 258))
-        list.push(l);
-    }
-    const row = hi * 259;
-    for (let l = 3, k = 0; l <= hi; l++) {
-      while (list[k] < l) k++;
-      first[row + l] = k;
-    }
-    byMax[hi] = Uint16Array.from(list);
+// Between distance checkpoints, try short copies, DEFLATE length-code
+// endpoints and neighbors of the longest match. Precompute each interval.
+const ENDPOINTS = [18, 22, 26, 30, 32, 34, 42, 50, 58, 66, 82, 98, 114, 130, 162, 194, 226, 258];
+const LENGTHS_BY_MAX = new Array(259);
+const FIRST_LENGTH = new Uint8Array(259 * 259);
+for (let hi = 3; hi <= MAX_MATCH; hi++) {
+  const list = [];
+  for (let l = 3; l <= hi; l++) {
+    if (l <= 16 || l >= hi - 5 || ENDPOINTS.includes(l)) list.push(l);
   }
-  return { byMax, first };
+  for (let l = 3, k = 0; l <= hi; l++) {
+    while (list[k] < l) k++;
+    FIRST_LENGTH[hi * 259 + l] = k;
+  }
+  LENGTHS_BY_MAX[hi] = Uint16Array.from(list);
 }
-const LENGTH_TABLES = [lengthTable(0), null, lengthTable(2), lengthTable(3), lengthTable(4), lengthTable(5)];
 
-function sparseParse(raw,off,n,buf,costs,out,cfg){
-  const quick=cfg.quick??0, fastFull=cfg.fastFull;
-  const {byMax,first}=LENGTH_TABLES[quick===1?0:quick];
-  const {count,edges,period,cost,choice}=buf;
-  const {litCost,lenCost,distCost}=costs;
-  cost[n]=0;
-  for(let i=n-1;i>=0;--i){
-    let v=cost[i+1]+litCost[raw[off+i]],win=0,lo=3;
-    const base=i*SLOTS,k=count[i];
-    if(period[i]){
-      const d=period[i],x=cost[i+258]+lenCost[258]+distCost[d];
-      if(x<v){v=x;win=(d<<9)|258;}
-    }else if(quick===1 && k===1 && (edges[base]&511)===258){
-      const e=edges[base],x=cost[i+258]+lenCost[258]+distCost[e>>>9];
-      if(x<v){v=x;win=e;}
-    }else for(let s=0;s<k;++s){
-      const e=edges[base+s],d=e>>>9,hi=e&511,dc=distCost[d];
-      if(hi<lo) continue;
-      if(fastFull && hi===258){
-        const x=cost[i+258]+lenCost[258]+dc;
-        if(x<v){v=x;win=e;}
-        break;
+function sparseParse(raw, off, n, buf, costs, out, fastFull) {
+  const { count, edges, period, cost, choice } = buf;
+  const { litCost, lenCost, distCost } = costs;
+  cost[n] = 0;
+  for (let i = n - 1; i >= 0; --i) {
+    let v = cost[i + 1] + litCost[raw[off + i]], win = 0;
+    const base = i * SLOTS, k = count[i], p = period[i];
+    if (p) {
+      const x = cost[i + MAX_MATCH] + lenCost[MAX_MATCH] + distCost[p];
+      if (x < v) { v = x; win = (p << 9) | MAX_MATCH; }
+    } else {
+      let lo = 3;
+      for (let s = 0; s < k; s++) {
+        const e = edges[base + s], d = e >>> 9, hi = e & 511, dc = distCost[d];
+        if (hi === MAX_MATCH && (k === 1 || fastFull)) {
+          const x = cost[i + MAX_MATCH] + lenCost[MAX_MATCH] + dc;
+          if (x < v) { v = x; win = e; }
+          break;
+        }
+        const lengths = LENGTHS_BY_MAX[hi];
+        let min = v - dc, pick = 0;
+        for (let j = FIRST_LENGTH[hi * 259 + lo]; j < lengths.length; j++) {
+          const l = lengths[j], x = cost[i + l] + lenCost[l];
+          if (x < min) { min = x; pick = l; }
+        }
+        if (pick) { v = min + dc; win = (d << 9) | pick; }
+        lo = hi + 1;
       }
-      const lengths=byMax[hi], packed=d<<9, bound=v-dc;
-      let min=bound, pick=0;
-      for(let j=first[hi*259+lo],c=lengths.length;j<c;++j){
-        const l=lengths[j],x=cost[i+l]+lenCost[l];
-        if(x<min){min=x;pick=l;}
+    }
+    cost[i] = v;
+    choice[i] = win;
+  }
+  let t = 0;
+  for (let i = 0; i < n; t++) {
+    const e = choice[i], l = e & 511;
+    out.len[t] = l;
+    if (e) {
+      out.dist[t] = e >>> 9;
+      i += l;
+    } else {
+      out.lit[t] = raw[off + i++];
+    }
+  }
+  out.start = 0;
+  out.count = t;
+}
+
+function sparseBody(raw, cfg) {
+  const n = raw.length, tile = Math.min(n, cfg.tile ?? PARSE_TILE);
+  const idx = sparseIndex(raw);
+  const buf = {
+    count: new Uint8Array(tile),
+    edges: new Uint32Array(tile * SLOTS),
+    period: new Uint8Array(tile),
+    children: new Int32Array(8),
+    cost: new Int32Array(tile + 1),
+    choice: new Uint32Array(tile),
+  };
+  const tmp = tokenBuf(tile), best = tokenBuf(tile), all = tokenBuf(n);
+  for (let off = 0; off < n; off += tile) {
+    const size = Math.min(tile, n - off);
+    btMatches(raw, idx, off, off + size, buf, cfg.maxChain);
+    sparseGreedy(raw, off, size, buf, tmp);
+    let bestBits = Infinity;
+    for (let it = 0; ; it++) {
+      const { freqLL, freqD, extraBits } = computeStats(tmp, size);
+      const bits = Math.min(prepareDynamic(freqLL, freqD).bits, fixedBits(freqLL, freqD)) + extraBits;
+      if (bits < bestBits) {
+        bestBits = bits;
+        copyTokens(best, tmp);
       }
-      if(pick){v=min+dc;win=packed|pick;}
-      lo=hi+1;
+      if (it >= cfg.iterations) break;
+      sparseParse(raw, off, size, buf, buildCosts(freqLL, freqD, COST_SCALE), tmp, cfg.fastFull);
     }
-    cost[i]=v;choice[i]=win;
+    const c = best.count, t = all.count;
+    all.len.set(best.len.subarray(0, c), t);
+    all.dist.set(best.dist.subarray(0, c), t);
+    all.lit.set(best.lit.subarray(0, c), t);
+    all.count += c;
   }
-  let t=0;
-  for(let i=0;i<n;++t){
-    const e=choice[i];
-    out.len[t]=e&511;
-    if(e){out.dist[t]=e>>>9;i+=e&511;}
-    else{out.lit[t]=raw[off+i];++i;}
-  }
-  out.start=0;out.count=t;
+  return encodeBestBody(raw, n, all);
 }
 
-function sparseBody(raw,cfg){
-  const n=raw.length, tile=Math.min(n,cfg.tile??262144), scale=cfg.scale??0;
-  const idx=sparseIndex(raw);
-  const buf={count:new Uint8Array(tile),edges:new Uint32Array(tile*SLOTS),period:new Uint8Array(tile),children:new Int32Array(8),
-    cost:scale?new Int32Array(tile+1):new Float64Array(tile+1),choice:new Uint32Array(tile)};
-  const tmp=tokenBuf(tile),best=tokenBuf(tile),all=tokenBuf(n);
-  for(let off=0;off<n;off+=tile){
-    const size=Math.min(tile,n-off);
-    btMatches(raw,idx,off,off+size,buf,cfg);
-    sparseGreedy(raw,off,size,buf,tmp);
-    let bestBits=Infinity;
-    for(let it=0;;++it){
-      const s=computeStats(tmp,size);
-      const bits=Math.min(prepareDynamic(s.freqLL,s.freqD).bits,fixedBits(s.freqLL,s.freqD))+s.extraBits;
-      if(bits<bestBits){bestBits=bits;copyTokens(best,tmp);}
-      if(it>=cfg.iterations) break;
-      sparseParse(raw,off,size,buf,buildCosts(s.freqLL,s.freqD,scale,cfg.unseen),tmp,cfg);
-    }
-    const t=all.count,c=best.count;
-    all.len.set(best.len.subarray(0,c),t);all.dist.set(best.dist.subarray(0,c),t);all.lit.set(best.lit.subarray(0,c),t);
-    all.count+=c;
-  }
-  return encodeBestBody(raw,n,all,cfg.blockPenalty);
-}
-
-function encodeBestBody(raw, n, set, penalty) {
+function encodeBestBody(raw, n, set) {
   const whole = encodeBody(raw, n, set, [0, set.count]);
-  const bounds = splitBlocks(set, penalty);
+  const bounds = splitBlocks(set);
   if (bounds.length === 2) return whole;
   const split = encodeBody(raw, n, set, bounds);
   return split.length < whole.length ? split : whole;
@@ -1136,7 +1167,7 @@ export function deflateZlib(raw, config) {
     return out;
   }
 
-  if(cfg.parser === 'sparse') return wrapZlib(raw,sparseBody(raw,cfg));
+  if (cfg.parser === 'sparse') return wrapZlib(raw, sparseBody(raw, cfg));
 
   const { mlen, mcnt, cacheLen, cacheDist } = findAllMatches(raw, n, cfg);
 
@@ -1179,7 +1210,7 @@ export function deflateZlib(raw, config) {
   return wrapZlib(raw, encodeBestBody(raw, n, bestSet));
 }
 
-function wrapZlib(raw,body){
+function wrapZlib(raw, body) {
   const out = new Uint8Array(2 + body.length + 4);
   out[0] = 0x78; out[1] = 0x9c;
   out.set(body, 2);

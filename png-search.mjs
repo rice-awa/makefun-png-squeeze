@@ -503,7 +503,8 @@ export function buildPng(width, height, form, idat) {
 
 // Zopfli config table, chosen by raw stream length only (deterministic).
 export const ZCFG_TABLE = Object.freeze([
-  Object.freeze({ max: Infinity, cfg: Object.freeze({ parser: 'sparse', bt: true, iterations: 2, maxChain: 32 }) }),
+  Object.freeze({ max: 3145728, cfg: Object.freeze({ parser: 'sparse', iterations: 3, maxChain: 32 }) }),
+  Object.freeze({ max: Infinity, cfg: Object.freeze({ parser: 'sparse', iterations: 1, maxChain: 12 }) }),
 ]);
 export function zcfgFor(n) {
   for (const row of ZCFG_TABLE) if (n <= row.max) return row.cfg;
