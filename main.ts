@@ -270,6 +270,9 @@ const DEF8 = { strategy: constants.Z_DEFAULT_STRATEGY, memLevel: 8 };
 const FILT = { strategy: constants.Z_FILTERED, memLevel: 9 };
 const RLE = { strategy: constants.Z_RLE, memLevel: 9 };
 const FIXED = { strategy: constants.Z_FIXED, memLevel: 8 };
+const DEF7 = { strategy: constants.Z_DEFAULT_STRATEGY, memLevel: 7 };
+const DEF6 = { strategy: constants.Z_DEFAULT_STRATEGY, memLevel: 6 };
+const DEF5 = { strategy: constants.Z_DEFAULT_STRATEGY, memLevel: 5 };
 const FILTERSET = [0, 1, 2, 4, 'minsum', 'pairs'];
 const PALFILTERS = [0, 'minsum'];
 
@@ -277,12 +280,12 @@ function bestPng(rgba, w, h) {
   const a = analyse(rgba);
   const forms = [];
   if (a.colours !== null) {
-    forms.push({ name: 'pal-count', form: paletteForm(rgba, a.colours, 'count'), filters: PALFILTERS, strategies: [DEF, DEF8] });
-    forms.push({ name: 'pal-first', form: paletteForm(rgba, a.colours, 'first'), filters: PALFILTERS, strategies: [DEF, DEF8] });
-    forms.push({ name: 'pal-lum', form: paletteForm(rgba, a.colours, 'luminance'), filters: PALFILTERS, strategies: [DEF, DEF8] });
+    forms.push({ name: 'pal-count', form: paletteForm(rgba, a.colours, 'count'), filters: PALFILTERS, strategies: [DEF, DEF8, DEF7, DEF6, DEF5] });
+    forms.push({ name: 'pal-first', form: paletteForm(rgba, a.colours, 'first'), filters: PALFILTERS, strategies: [DEF, DEF8, DEF7, DEF6, DEF5] });
+    forms.push({ name: 'pal-lum', form: paletteForm(rgba, a.colours, 'luminance'), filters: PALFILTERS, strategies: [DEF, DEF8, DEF7, DEF6, DEF5] });
   }
   const ch = channelForm(rgba, a, a.grey);
-  forms.push({ name: 'channels', form: ch, filters: FILTERSET, strategies: [DEF, DEF8, FILT] });
+  forms.push({ name: 'channels', form: ch, filters: FILTERSET, strategies: [DEF, DEF8, DEF7, DEF6, DEF5, FILT] });
 
   let best = null;
   const consider = (bytes, form, z, name, choice, strategy) => {
