@@ -3,6 +3,7 @@
 import { deflateSync, inflateSync, constants } from 'node:zlib';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { encodeBest } from './png-search.mjs';
 
 const SIG = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
 const CRC = (() => {
@@ -324,9 +325,9 @@ for (const id of readdirSync(IN).sort()) {
   mkdirSync(join(OUT, id), { recursive: true });
   try {
     const { w, h, rgba } = decodePng(readFileSync(src));
-    const { out, meta } = bestPng(rgba, w, h);
+    const { bytes: out, meta } = encodeBest(rgba, w, h);
     writeFileSync(join(OUT, id, 'image.png'), out);
-    console.error(`${id} ${w}x${h} ${meta.bytes} bytes via ${meta.name}/${meta.choice}`);
+    console.error(`${id} ${w}x${h} ${meta.total} bytes via ${meta.form}/${meta.filter}/m${meta.memLevel}/w${meta.windowBits}/${meta.strategy}`);
   } catch (err) {
     // Never leave an instance unanswered: the input is always a PNG the checker reads, so copy it.
     writeFileSync(join(OUT, id, 'image.png'), readFileSync(src));
